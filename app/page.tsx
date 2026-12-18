@@ -1,11 +1,14 @@
 "use client";
 
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useRouter } from "next/navigation";
 import {
   ArrowDown, ArrowRight, ArrowUp, AudioLines, Check, ChevronDown, CircleHelp,
   Compass, FileText, Github, Image, LayoutGrid, LogOut, Menu, Paperclip, Plus, Sparkles,
   Smartphone, X,
 } from "lucide-react";
+import { clearPendingFiles, loadPendingFiles, savePendingFiles } from "@/lib/pending-assets";
+import { MAX_ASSET_SIZE, MAX_ASSET_TOTAL_SIZE, MAX_PROJECT_ASSETS, resolveAssetContentType } from "@/lib/project-assets";
 
 const prompts = [
   { icon: LayoutGrid, title: "A simple habit tracker", detail: "Build a daily routine I can stick to" },
@@ -20,7 +23,7 @@ const publicApps = [
   { name: "Local Table", category: "Food & drink", maker: "Jordan Lee", tint: "peach", mark: "lt", visual: "table" },
 ];
 
-type Attachment = { file: File; url: string };
+type Attachment = { file: File; url: string; contentType: string };
 type SessionUser = { id: number; name: string | null; email: string; credits: number };
 type SavedProject = { id: number; title: string; prompt: string; status: string; createdAt: string };
 
@@ -39,6 +42,7 @@ function ProjectCard({ app, featured }: { app: (typeof publicApps)[number]; feat
 }
 
 export default function Home() {
+  const router = useRouter();
   const [session, setSession] = useState<SessionUser | null>(null);
   const [projects, setProjects] = useState<SavedProject[]>([]);
   const [prompt, setPrompt] = useState("");
@@ -50,12 +54,14 @@ export default function Home() {
   const [password, setPassword] = useState("");
   const [authError, setAuthError] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [sessionReady, setSessionReady] = useState(false);
   const [notice, setNotice] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const pendingPrompt = useRef(false);
   const socialCallbackStarted = useRef(false);
+  const submissionInProgress = useRef(false);
   const isSignedIn = Boolean(session);
   const projectCards = projects.map((project, index) => ({
     ...publicApps[index % publicApps.length],
@@ -103,8 +109,12 @@ export default function Home() {
     const shouldResume = sessionStorage.getItem("appbuilder_oauth_resume") === "1";
     if (savedPrompt) setPrompt(savedPrompt);
     pendingPrompt.current = shouldResume;
+    const restoreFiles = () => loadPendingFiles().then((files) => {
+      if (files.length) setAttachments(files.map((file) => ({ file, url: URL.createObjectURL(file), contentType: resolveAssetContentType(file.name, file.type) ?? "" })));
+    });
 
     if (!token || !callbackState) {
+      if (shouldResume) void restoreFiles().catch(() => setAuthError("Your selected files couldn't be restored. Please choose them again."));
       setAuthMode("sign-in");
       setAuthError(providerError ? "Google or GitHub sign-in wasn't completed. You can try again." : "We couldn't verify the sign-in response. Please try again.");
       setAuthOpen(true);
@@ -122,13 +132,17 @@ export default function Home() {
       sessionStorage.removeItem("appbuilder_oauth_prompt");
       sessionStorage.removeItem("appbuilder_oauth_resume");
       if (shouldResume && savedPrompt) {
+        const files = await loadPendingFiles();
+        setAttachments(files.map((file) => ({ file, url: URL.createObjectURL(file), contentType: resolveAssetContentType(file.name, file.type) ?? "" })));
         pendingPrompt.current = false;
-        await savePrompt(savedPrompt);
+        if (await createProject(savedPrompt, files)) await clearPendingFiles();
       } else {
         pendingPrompt.current = false;
+        await clearPendingFiles();
         await loadProjects();
       }
     }).catch((error: unknown) => {
+      if (shouldResume) void restoreFiles().catch(() => setAuthError("Your selected files couldn't be restored. Please choose them again."));
       setAuthMode("sign-in");
       setAuthError(error instanceof Error ? error.message : "We couldn't finish signing you in. Please try again.");
       setAuthOpen(true);
@@ -137,7 +151,20 @@ export default function Home() {
 
   function attachFiles(event: ChangeEvent<HTMLInputElement>) {
     const selected = Array.from(event.target.files ?? []);
-    setAttachments((current) => [...current, ...selected.slice(0, Math.max(0, 5 - current.length)).map((file) => ({ file, url: URL.createObjectURL(file) }))]);
+    let totalSize = attachments.reduce((total, item) => total + item.file.size, 0);
+    const accepted: Attachment[] = [];
+    let rejected = "";
+    for (const file of selected) {
+      const contentType = resolveAssetContentType(file.name, file.type);
+      if (!contentType) { rejected = `${file.name} isn't a supported file type.`; continue; }
+      if (file.size < 1 || file.size > MAX_ASSET_SIZE) { rejected = `${file.name} must be 15 MB or smaller.`; continue; }
+      if (attachments.length + accepted.length >= MAX_PROJECT_ASSETS) { rejected = `You can attach up to ${MAX_PROJECT_ASSETS} files.`; continue; }
+      if (totalSize + file.size > MAX_ASSET_TOTAL_SIZE) { rejected = "The combined file size must be 40 MB or less."; continue; }
+      totalSize += file.size;
+      accepted.push({ file, url: URL.createObjectURL(file), contentType });
+    }
+    setAttachments((current) => [...current, ...accepted]);
+    if (rejected) setNotice(rejected);
     event.target.value = "";
   }
 
@@ -169,7 +196,7 @@ export default function Home() {
       setFullName("");
       if (pendingPrompt.current) {
         pendingPrompt.current = false;
-        await savePrompt(prompt);
+        await createProject(prompt, attachments.map(({ file }) => file));
       } else {
         await loadProjects();
       }
@@ -180,22 +207,96 @@ export default function Home() {
     }
   }
 
-  async function savePrompt(value: string) {
+  async function cleanupUploads(keys: string[]) {
+    if (!keys.length) return;
+    await fetch("/api/storage/cleanup", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ keys }),
+    }).catch(() => undefined);
+  }
+
+  async function createProject(value: string, files: File[]) {
+    if (submissionInProgress.current) return false;
+    submissionInProgress.current = true;
+    const uploaded: { key: string; name: string; contentType: string; size: number }[] = [];
+    let stage = "preparing the project";
+    setIsSubmitting(true);
+    setNotice("");
     try {
+      for (let index = 0; index < files.length; index += 1) {
+        const file = files[index];
+        const contentType = resolveAssetContentType(file.name, file.type);
+        stage = `preparing an upload for ${file.name}`;
+        setNotice(`Preparing asset ${index + 1} of ${files.length}…`);
+        const urlResponse = await fetch("/api/storage/upload-urls", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ files: [{ name: file.name, contentType, size: file.size }] }),
+        });
+        const urlData = await urlResponse.json() as { uploads?: { key: string; name: string; contentType: string; size: number; url: string }[]; error?: string };
+        if (!urlResponse.ok || !urlData.uploads?.[0]) {
+          if (urlResponse.status === 401) {
+            pendingPrompt.current = true;
+            setAuthMode("sign-in");
+            setAuthOpen(true);
+          }
+          throw new Error(urlData.error ?? `Could not prepare an upload for ${file.name}.`);
+        }
+
+        const target = urlData.uploads[0];
+        uploaded.push({ key: target.key, name: target.name, contentType: target.contentType, size: target.size });
+        stage = `uploading ${file.name}`;
+        setNotice(`Uploading asset ${index + 1} of ${files.length}…`);
+        const uploadThroughApp = async () => {
+          setNotice(`Securely uploading asset ${index + 1} of ${files.length}...`);
+          const response = await fetch("/api/storage/upload", {
+            method: "POST",
+            headers: {
+              "content-type": target.contentType,
+              "x-file-name": encodeURIComponent(file.name),
+              "x-file-size": String(file.size),
+            },
+            body: file,
+          });
+          const data = await response.json() as { asset?: { key: string; name: string; contentType: string; size: number }; error?: string };
+          if (!response.ok || !data.asset) throw new Error(data.error ?? `Could not upload ${file.name}.`);
+          uploaded[uploaded.length - 1] = data.asset;
+        };
+        if (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") {
+          await cleanupUploads([target.key]);
+          await uploadThroughApp();
+          continue;
+        }
+        let uploadResponse: Response | undefined;
+        try {
+          uploadResponse = await fetch(target.url, { method: "PUT", headers: { "content-type": target.contentType }, body: file });
+        } catch {
+          // The storage bucket may reject browser origins. Use the authenticated server upload route.
+        }
+        if (!uploadResponse?.ok) {
+          await cleanupUploads([target.key]);
+          await uploadThroughApp();
+        }
+      }
+
+      stage = "saving the project";
+      setNotice("Saving your project…");
       const response = await fetch("/api/projects", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ prompt: value }),
+        body: JSON.stringify({ prompt: value, assets: uploaded }),
       });
       const data = await response.json() as { project?: SavedProject; error?: string };
       if (!response.ok || !data.project) {
+        await cleanupUploads(uploaded.map((asset) => asset.key));
         if (response.status === 401) {
           pendingPrompt.current = true;
           setAuthMode("sign-in");
           setAuthOpen(true);
         }
         setNotice(data.error ?? "Your idea is still here. Please try again.");
-        return;
+        return false;
       }
       setProjects((current) => [data.project!, ...current]);
       setPrompt("");
@@ -203,15 +304,23 @@ export default function Home() {
         current.forEach(({ url }) => URL.revokeObjectURL(url));
         return [];
       });
-      setNotice("Your idea is saved as a draft. App generation and file uploads aren't connected yet.");
-    } catch {
-      setNotice("We couldn't save your idea. It's still here; please try again.");
+      await clearPendingFiles().catch(() => undefined);
+      router.push(`/workspace/${data.project.id}`);
+      return true;
+    } catch (error) {
+      await cleanupUploads(uploaded.map((asset) => asset.key));
+      const detail = error instanceof Error ? error.message : "Please try again.";
+      setNotice(`We couldn't finish ${stage}. ${detail}`);
+      return false;
+    } finally {
+      setIsSubmitting(false);
+      submissionInProgress.current = false;
     }
   }
 
   function submitPrompt(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!sessionReady) return;
+    if (!sessionReady || isSubmitting) return;
     if (!prompt.trim() || prompt.trim().length > 8000) {
       if (prompt.trim().length > 8000) setNotice("Keep your idea under 8,000 characters.");
       return;
@@ -223,11 +332,12 @@ export default function Home() {
       setAuthOpen(true);
       return;
     }
-    void savePrompt(prompt);
+    void createProject(prompt, attachments.map(({ file }) => file));
   }
 
-  function startSocialLogin(provider: "google" | "github") {
+  async function startSocialLogin(provider: "google" | "github") {
     try {
+      if (pendingPrompt.current) await savePendingFiles(attachments.map(({ file }) => file));
       sessionStorage.setItem("appbuilder_oauth_prompt", prompt);
       sessionStorage.setItem("appbuilder_oauth_resume", pendingPrompt.current ? "1" : "0");
       window.location.assign(`/api/auth/social/${provider}`);
@@ -262,11 +372,11 @@ export default function Home() {
 
       <form className="prompt-box" onSubmit={submitPrompt}>
         <label className="visually-hidden" htmlFor="app-prompt">Describe the app you want to create</label>
-        <textarea id="app-prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="A little app that helps me…" rows={3} />
-        {attachments.length > 0 && <div className="attachment-list">{attachments.map(({ file, url }, index) => <div className="attachment-preview" key={`${file.name}-${index}`}>{file.type.startsWith("image/") ? <img src={url} alt="" /> : <span className="file-icon"><FileText size={17} /></span>}<span className="attachment-name">{file.name}</span><button type="button" aria-label={`Remove ${file.name}`} onClick={() => removeAttachment(index)}><X size={14} /></button></div>)}</div>}
+        <textarea id="app-prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="A little app that helps me…" rows={3} disabled={isSubmitting} />
+        {attachments.length > 0 && <div className="attachment-list">{attachments.map(({ file, url }, index) => <div className="attachment-preview" key={`${file.name}-${index}`}>{file.type.startsWith("image/") ? <img src={url} alt="" /> : <span className="file-icon"><FileText size={17} /></span>}<span className="attachment-name">{file.name}</span><button type="button" aria-label={`Remove ${file.name}`} disabled={isSubmitting} onClick={() => removeAttachment(index)}><X size={14} /></button></div>)}</div>}
         {notice && <p className="prompt-notice" role="status">{notice}</p>}
-        <div className="prompt-toolbar"><div className="prompt-tools"><input ref={fileInput} type="file" multiple accept="image/*,.pdf,.txt,.doc,.docx" onChange={attachFiles} hidden /><button type="button" className="tool-button" onClick={() => fileInput.current?.click()}><Paperclip size={16} /><span>Attach</span></button><button type="button" className="tool-button model-button"><Sparkles size={15} /><span>AppBuilder AI</span><ChevronDown size={14} /></button></div>
-          <div className="prompt-send-hint"><span>Press <kbd>↵</kbd> to create</span><button className="send-button" type="submit" aria-label="Create app" disabled={!prompt.trim() || !sessionReady}><ArrowUp size={19} /></button></div>
+        <div className="prompt-toolbar"><div className="prompt-tools"><input ref={fileInput} type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif,image/avif,.pdf,.txt,.doc,.docx" onChange={attachFiles} hidden /><button type="button" className="tool-button" disabled={isSubmitting} onClick={() => fileInput.current?.click()}><Paperclip size={16} /><span>Attach</span></button><button type="button" className="tool-button model-button"><Sparkles size={15} /><span>AppBuilder AI</span><ChevronDown size={14} /></button></div>
+          <div className="prompt-send-hint"><span>{isSubmitting ? notice : <>Press <kbd>↵</kbd> to create</>}</span><button className="send-button" type="submit" aria-label="Create app" disabled={!prompt.trim() || !sessionReady || isSubmitting}>{isSubmitting ? "…" : <ArrowUp size={19} />}</button></div>
         </div>
       </form>
 

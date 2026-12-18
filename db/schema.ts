@@ -26,9 +26,21 @@ export const appProjects = pgTable("app_projects", {
   createdAt: timestamp("created_at").defaultNow().notNull(),
 }, (table) => [index("app_projects_user_created_idx").on(table.userId, table.createdAt)]);
 
+export const projectAssets = pgTable("project_assets", {
+  id: serial("id").primaryKey(),
+  projectId: integer("project_id").notNull().references(() => appProjects.id, { onDelete: "cascade" }),
+  storageKey: text("storage_key").notNull().unique(),
+  fileName: text("file_name").notNull(),
+  contentType: text("content_type").notNull(),
+  size: integer("size").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => [index("project_assets_project_idx").on(table.projectId)]);
+
 export type User = typeof users.$inferSelect;
 export type NewUser = typeof users.$inferInsert;
 export type Post = typeof posts.$inferSelect;
 export type NewPost = typeof posts.$inferInsert;
 export type AppProject = typeof appProjects.$inferSelect;
 export type NewAppProject = typeof appProjects.$inferInsert;
+export type ProjectAsset = typeof projectAssets.$inferSelect;
+export type NewProjectAsset = typeof projectAssets.$inferInsert;
